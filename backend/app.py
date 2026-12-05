@@ -28,6 +28,9 @@ CORS(app, resources={r"/api/*": {"origins": origins}})
 db = SQLAlchemy(app)
 jwt = JWTManager(app)
 
+OPENWEATHER_KEY = os.environ.get("OPENWEATHER_API_KEY", "").strip()
+WEATHERAPI_KEY = os.environ.get("WEATHERAPI_KEY", "").strip()
+
 
 class User(db.Model):
     id = db.Column(db.Integer, primary_key=True)
@@ -89,8 +92,116 @@ def classify(temp, feels, rain, wind, code):
     return "Cool", "primary", "Light layers recommended, especially in the evening."
 
 
+# ---------------------------------------------------------------------------
+# Weather providers. Each returns the same dict shape:
+#   temperature_2m, apparent_temperature, relative_humidity_2m,
+#   precipitation (mm), wind_speed_10m (km/h), weather_code (WMO), time
+# ---------------------------------------------------------------------------
+
+def owm_to_wmo(owm_id):
+    if 200 <= owm_id < 300:
+        return 95
+    if 300 <= owm_id < 400:
+        return 53
+    if owm_id == 500:
+        return 61
+    if owm_id == 501:
+        return 63
+    if owm_id in (502, 503, 504):
+        return 65
+    if owm_id == 511:
+        return 66
+    if owm_id == 520:
+        return 80
+    if owm_id == 521:
+        return 81
+    if owm_id in (522, 531):
+        return 82
+    return 0
+
+
+WEATHERAPI_THUNDER = {1087, 1273, 1276, 1279, 1282}
+WEATHERAPI_HEAVY = {1195, 1243, 1246}
+WEATHERAPI_RAIN = {1063, 1150, 1153, 1168, 1171, 1180, 1183, 1186, 1189, 1192, 1198, 1201, 1240}
+
+
+def weatherapi_to_wmo(code):
+    if code in WEATHERAPI_THUNDER:
+        return 95
+    if code in WEATHERAPI_HEAVY:
+        return 65
+    if code in WEATHERAPI_RAIN:
+        return 61
+    return 0
+
+
+def from_openweather(lat, lon):
+    r = requests.get(
+        "https://api.openweathermap.org/data/2.5/weather",
+        params={"lat": lat, "lon": lon, "units": "metric", "appid": OPENWEATHER_KEY},
+        timeout=10,
+    )
+    r.raise_for_status()
+    d = r.json()
+    rain = (d.get("rain") or {}).get("1h", 0.0)
+    return {
+        "temperature_2m": d["main"]["temp"],
+        "apparent_temperature": d["main"]["feels_like"],
+        "relative_humidity_2m": d["main"]["humidity"],
+        "precipitation": rain,
+        "wind_speed_10m": round(d["wind"]["speed"] * 3.6, 1),  # m/s -> km/h
+        "weather_code": owm_to_wmo(d["weather"][0]["id"]),
+        "time": datetime.utcfromtimestamp(d["dt"]).isoformat(),
+    }
+
+
+def from_weatherapi(lat, lon):
+    r = requests.get(
+        "https://api.weatherapi.com/v1/current.json",
+        params={"key": WEATHERAPI_KEY, "q": f"{lat},{lon}"},
+        timeout=10,
+    )
+    r.raise_for_status()
+    c = r.json()["current"]
+    return {
+        "temperature_2m": c["temp_c"],
+        "apparent_temperature": c["feelslike_c"],
+        "relative_humidity_2m": c["humidity"],
+        "precipitation": c.get("precip_mm", 0.0),
+        "wind_speed_10m": c["wind_kph"],
+        "weather_code": weatherapi_to_wmo(c["condition"]["code"]),
+        "time": c.get("last_updated"),
+    }
+
+
+def from_openmeteo(lat, lon):
+    r = requests.get(
+        "https://api.open-meteo.com/v1/forecast",
+        params={
+            "latitude": lat,
+            "longitude": lon,
+            "current": "temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,wind_speed_10m,weather_code",
+            "timezone": "Asia/Manila",
+        },
+        timeout=10,
+    )
+    r.raise_for_status()
+    return r.json()["current"]
+
+
+def provider_list():
+    providers = []
+    if OPENWEATHER_KEY:
+        providers.append(("OpenWeatherMap", from_openweather))
+    if WEATHERAPI_KEY:
+        providers.append(("WeatherAPI", from_weatherapi))
+    providers.append(("Open-Meteo", from_openmeteo))  # last resort, no key
+    return providers
+
+
 weather_cache = {}
-CACHE_SECONDS = 600
+CACHE_SECONDS = 1800       # 30 minutes
+STALE_OK_SECONDS = 86400   # use old data up to 24h if every provider fails
 
 
 def fetch_weather(lat, lon):
@@ -100,35 +211,19 @@ def fetch_weather(lat, lon):
     if cached and now - cached[0] < CACHE_SECONDS:
         return cached[1]
 
-    last_error = None
-    for attempt in range(3):
+    errors = []
+    for name, func in provider_list():
         try:
-            response = requests.get(
-                "https://api.open-meteo.com/v1/forecast",
-                params={
-                    "latitude": key[0],
-                    "longitude": key[1],
-                    "current": "temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,wind_speed_10m,weather_code",
-                    "timezone": "Asia/Manila",
-                },
-                timeout=15,
-            )
-            if response.status_code == 429:
-                last_error = "rate limited (429)"
-                time.sleep(1.5 * (attempt + 1))
-                continue
-            response.raise_for_status()
-            current = response.json()["current"]
+            current = func(key[0], key[1])
             weather_cache[key] = (now, current)
             return current
-        except (requests.RequestException, KeyError, ValueError) as error:
-            last_error = repr(error)
-            time.sleep(1)
+        except (requests.RequestException, KeyError, ValueError, IndexError, TypeError) as error:
+            errors.append(f"{name}: {error!r}")
+            app.logger.error("%s failed: %r", name, error)
 
-    app.logger.error("Open-Meteo failed: %s", last_error)
-    if cached:
+    if cached and now - cached[0] < STALE_OK_SECONDS:
         return cached[1]
-    raise requests.RequestException(last_error)
+    raise requests.RequestException("; ".join(errors))
 
 
 def valid_ph_point(lat, lon):
@@ -268,4 +363,8 @@ def history():
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=True)
+    app.run(
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", 5000)),
+        debug=os.environ.get("FLASK_DEBUG") == "1",
+    )
